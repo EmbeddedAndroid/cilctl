@@ -436,6 +436,57 @@ class Up(Base):
         self.assertEqual(self.last_post(), {"pool": "arm64", "requester": "t-up", "image": "debian-13-arm64",
                                             "cpu": 4, "ram_mb": 4096, "disk_gb": 30, "ttl_min": 60, "npus": 1})
 
+    def test_up_volumes(self):
+        rc, out, err = self.run_cli("up", "--name", "t-vol", "--volume", "yocto-dl:/var/cache/yocto/downloads:60",
+                                    "--volume=yocto-sstate:/var/cache/yocto/sstate:150")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.last_post()["volumes"], [
+            {"uuid": "yocto-dl", "mount": "/var/cache/yocto/downloads", "size_gb": 60},
+            {"uuid": "yocto-sstate", "mount": "/var/cache/yocto/sstate", "size_gb": 150}])
+        for bad in ("yocto-dl:/x", "Yocto:/x:1", "x:rel:1", "x:/a b:1", "x:/a/../b:1", "x:/a/./b:1", "x:/a:0", "x:/a:lots"):
+            c = self.nposts()
+            rc, _, err = self.run_cli("up", "--volume", bad)
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("UUID:MOUNT:GB", err)
+            self.assertEqual(self.nposts(), c, bad)
+        for bad in ("x:/:1", "x:/etc:1", "x://usr/:1", "x:/home:1", "x:/home/ubuntu:1",
+                    "x:/home/ubuntu/cache:1", "x:/etc/ssh:1", "x:/var/lib/cloud:1",
+                    "x:/var/lib:1", "x:/var:1", "x:/tmp:1", "x:/lib64:1", "x:/var/run:1"):
+            c = self.nposts()
+            rc, _, err = self.run_cli("up", "--volume", bad)
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("would hide", err)
+            self.assertEqual(self.nposts(), c, bad)
+        for bad, why in ((["x:/w/s:1", "y:/w:1"], "inside"), (["x:/a:99999"], "65536"),
+                         (["x:/" + "a" * 300 + ":1"], "UUID:MOUNT:GB")):
+            c = self.nposts()
+            argv = ["up"]
+            for x in bad:
+                argv += ["--volume", x]
+            rc, _, err = self.run_cli(*argv)
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn(why, err)
+            self.assertEqual(self.nposts(), c, bad)
+        rc, _, err = self.run_cli("up", "--volume", "x://usr/local/cache/:1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.last_post()["volumes"][0]["mount"], "/usr/local/cache")
+        self.assertEqual(self.run_cli("up")[0], 0)
+        self.assertNotIn("volumes", self.last_post())
+
+    def test_volumes(self):
+        rc, out, _ = self.run_cli("volumes")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "uuid=yocto-dl host_id=1 size_gb=60 last_lease_id=7 "
+                                      "last_attached_at=2026-12-09T10:00:00")
+        rc, out, _ = self.run_cli("volume-delete", "yocto-dl")
+        self.assertEqual((rc, out.strip()), (0, "volume yocto-dl deleted"))
+        rc, _, err = self.run_cli("volume-delete", "busy")
+        self.assertEqual(rc, 1)
+        self.assertIn("HTTP 409", err)
+        self.assertIn("volume_busy", err)
+        for args in ((), ("a", "b"), ("../x",)):
+            self.assertNotEqual(self.run_cli("volume-delete", *args)[0], 0, args)
+
     def test_up_setup(self):
         e = self.config(RECIPE)
         rc, out, err = self.run_cli("up", "--name", "t-tiny", "--setup", "tiny", "--ttl", "30", env=e)

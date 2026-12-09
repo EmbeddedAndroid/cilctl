@@ -127,6 +127,9 @@ class H(BaseHTTPRequestHandler):
             return self.reply(lease(int(p.rsplit("/", 1)[1]), "ready"))
         if p == "/api/v1/leases/4":
             return self.reply(lease(4, "released"))
+        if p == "/api/v1/volumes":
+            return self.reply([{"uuid": "yocto-dl", "host_id": 1, "size_gb": 60, "last_lease_id": 7,
+                                "last_attached_at": "2026-12-09T10:00:00", "filename": "cil-vol-yocto-dl"}])
         if p == "/api/v1/leases/7/events":
             return self.reply([{"ts": "2026-11-13T19:00:00", "kind": "ready", "detail": "up"}])
         self.reply({"detail": "not found"}, 404)
@@ -138,7 +141,8 @@ class H(BaseHTTPRequestHandler):
         if p == "/api/v1/leases":
             with open(os.environ["STUB_POSTS"], "a") as f:
                 f.write(json.dumps(body, sort_keys=True) + "\n")
-            if set(body) - {"pool", "requester", "image", "cpu", "ram_mb", "disk_gb", "ttl_min", "npus"}:
+            if set(body) - {"pool", "requester", "image", "cpu", "ram_mb", "disk_gb", "ttl_min", "npus",
+                            "volumes"}:
                 return self.reply({"detail": "unexpected field"}, 422)
             if "npus" in body and (type(body["npus"]) is not int or not 1 <= body["npus"] <= 4):
                 return self.reply({"detail": "npus: 1 to 4 when given"}, 422)
@@ -150,6 +154,12 @@ class H(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         pre, p = self.split()
+        if p == "/api/v1/volumes/yocto-dl":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if p == "/api/v1/volumes/busy":
+            return self.reply({"detail": "volume busy on host host-a: volume_busy"}, 409)
         if p == "/api/v1/leases/7":
             return self.reply(lease(7, "released"))
         if p == "/api/v1/leases/8":

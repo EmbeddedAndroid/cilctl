@@ -13,8 +13,10 @@ only; runs on Linux, macOS and Windows (py -3 cilctl, or cilctl.cmd).
   wait <id>                 poll until ready; store the key (dropped if
                             the lease has failed or is released)
   up [--name SLUG] [--image I] [--cpu N] [--ram MB] [--disk GB]
-     [--ttl MIN] [--npus N] [--setup RECIPE]
+     [--ttl MIN] [--npus N] [--volume UUID:MOUNT:GB]... [--setup RECIPE]
                             request + wait (+ setup); prints how to connect
+  volumes                   persistent volumes: host, size, last lease
+  volume-delete <uuid>      remove a volume and its data
   setup <id> RECIPE         llama-server with a model, plus OpenCode
   ssh <id> [cmd...]         shell, or one command (one argument is a
                             shell line); ~/.opencode/bin is on PATH
@@ -72,6 +74,12 @@ REMOTE_PATH = "export PATH=$HOME/.opencode/bin:$HOME/.local/bin:$PATH; "
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 IMAGE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
 NUM = re.compile(r"^(0|[1-9][0-9]*)$")
+VOLUME = re.compile(r"^([a-z0-9][a-z0-9-]{0,63}):(/[A-Za-z0-9._/-]{0,254}):([1-9][0-9]{0,4})$")
+VOLUME_UUID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+# the CIL refuses a volume in, below or above these (but /usr/local and
+# below), and at /tmp
+MOUNT_TREES = ("/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32",
+               "/proc", "/run", "/sbin", "/sys", "/usr", "/var/lib/cloud", "/var/lock", "/var/run")
 URL = re.compile(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$")
 # lower case, a letter first (digits are lease ids in a state dir); "_" is
 # kept for the state dirs of bare URLs
@@ -763,7 +771,28 @@ def c_leases(cfg, api, a):
     show([seen[k] for k in sorted(seen, key=lambda i: -(i or 0))], LEASE_FIELDS)
 
 
-def lease_body(requester, image, cpu, ram, disk, ttl, npus):
+def mount_refused(m):
+    if m == "/usr/local" or m.startswith("/usr/local/"):
+        return False
+    return m == "/tmp" or any(m == t or m.startswith(t + "/") or t.startswith(m.rstrip("/") + "/")
+                              for t in MOUNT_TREES)
+
+
+def volume_spec(v):
+    """UUID:MOUNT:GB -> a lease request's volume."""
+    m = VOLUME.match(v or "")
+    parts = [p for p in m.group(2).split("/") if p] if m else []
+    if not m or any(p in (".", "..") for p in parts):
+        die("volume: UUID:MOUNT:GB, e.g. yocto-dl:/var/cache/yocto/downloads:60")
+    mount = "/" + "/".join(parts)
+    if int(m.group(3)) > 65536:
+        die("volume: at most 65536 GB")
+    if mount_refused(mount):
+        die("volume: %s would hide the guest's system files, cloud-init's state or a home" % mount)
+    return {"uuid": m.group(1), "mount": mount, "size_gb": int(m.group(3))}
+
+
+def lease_body(requester, image, cpu, ram, disk, ttl, npus, volumes=()):
     """Checked fields of a lease request; pool and image are added by
     post_lease."""
     if not SLUG.match(requester):
@@ -777,6 +806,13 @@ def lease_body(requester, image, cpu, ram, disk, ttl, npus):
          "disk_gb": v["disk_gb"], "ttl_min": v["ttl_min"]}
     if v["npus"]:
         b["npus"] = v["npus"]
+    if volumes:
+        b["volumes"] = [volume_spec(x) for x in volumes]
+        mounts = [x["mount"] for x in b["volumes"]]
+        for x in mounts:
+            for y in mounts:
+                if y.startswith(x + "/"):
+                    die("volume: %s is inside %s" % (y, x))
     return b
 
 
@@ -913,6 +949,28 @@ def c_extend(cfg, api, a):
     i = lease_id(a[0] if a else None)
     m = num(a[1] if len(a) > 1 else None, "minutes")
     show(api.json("POST", "/leases/%d/extend" % i, {"add_min": m}), ["id", "status", "expires_at"])
+
+
+VOLUME_FIELDS = ["uuid", "host_id", "size_gb", "last_lease_id", "last_attached_at"]
+
+
+def c_volumes(cfg, api, a):
+    if a:
+        die("usage: volumes")
+    show(api.json("GET", "/volumes"), VOLUME_FIELDS)
+
+
+def c_volume_delete(cfg, api, a):
+    if len(a) != 1 or not VOLUME_UUID.match(a[0]):
+        die("usage: volume-delete <uuid>")
+    code, d = api.call("DELETE", "/volumes/" + a[0], timeout=180)
+    if code == 204:
+        print("volume %s deleted" % a[0])
+        return 0
+    detail = d.get("detail") if isinstance(d, dict) else None
+    print("%s: volume %s: HTTP %d %s" % (PROG, a[0], code, json.dumps(detail)[:300] if detail else ""),
+          file=sys.stderr)
+    return 1
 
 
 def c_events(cfg, api, a):
@@ -1199,17 +1257,21 @@ def default_name():
 def c_up(cfg, api, a):
     o = {"name": None, "image": None, "cpu": None, "ram": None, "disk": None, "ttl": None,
          "npus": None, "setup": None}
+    vols = []
     it = iter(a)
     for x in it:
         k, eq, v = x.partition("=")
         k = k[2:] if k.startswith("--") else None
-        if k not in o:
+        if k not in o and k != "volume":
             die("up: unknown option %r" % x)
         if not eq:
             v = next(it, None)
             if v is None:
                 die("up: --%s needs a value" % k)
-        o[k] = v
+        if k == "volume":
+            vols.append(v)
+        else:
+            o[k] = v
     base = {"npus": 0, "cpu": 2, "ram": 2048, "disk": 20, "ttl": 120}
     if o["setup"]:
         r = cfg.recipe(o["setup"])
@@ -1221,7 +1283,8 @@ def c_up(cfg, api, a):
     for k in base:
         if o[k] is None:
             o[k] = base[k]
-    b = lease_body(o["name"] or default_name(), o["image"], o["cpu"], o["ram"], o["disk"], o["ttl"], o["npus"])
+    b = lease_body(o["name"] or default_name(), o["image"], o["cpu"], o["ram"], o["disk"], o["ttl"], o["npus"],
+                   vols)
     r = post_lease(cfg, api, b)
     i = r.get("id") if isinstance(r, dict) else None
     if not isinstance(i, int):
@@ -1318,7 +1381,7 @@ CMDS = {"cils": c_cils, "setups": c_setups, "health": c_health, "pools": c_pools
         "images": c_images, "leases": c_leases, "request": c_request, "wait": c_wait, "up": c_up,
         "setup": c_setup, "ssh": c_ssh, "opencode": c_opencode, "forward": c_forward, "copy": c_copy,
         "scp": c_copy, "apt": c_apt, "extend": c_extend, "events": c_events, "release": c_release,
-        "doctor": c_doctor}
+        "doctor": c_doctor, "volumes": c_volumes, "volume-delete": c_volume_delete}
 NO_URL = ("cils", "setups")
 
 

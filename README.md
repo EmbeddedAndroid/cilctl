@@ -108,7 +108,7 @@ leases [--all]                live leases; --all also lists released and failed 
 request <requester> [image] [cpu] [ram_mb] [disk_gb] [ttl_min] [npus]
 wait <id>                     poll until ready and store the key
 up [--name SLUG] [--image I] [--cpu N] [--ram MB] [--disk GB] [--ttl MIN]
-   [--npus N] [--setup RECIPE]
+   [--npus N] [--volume UUID:MOUNT:GB]... [--setup RECIPE]
 setup <id> RECIPE
 ssh <id> [cmd...]             one argument is a shell line; several are a
                               command and its arguments, quoted for you
@@ -119,6 +119,8 @@ apt <id>                      point the guest's apt sources at the CIL's mirror
 extend <id> <min>
 events <id>
 release <id>
+volumes                       persistent volumes: host, size, last lease
+volume-delete <uuid>          remove a volume and its data
 doctor [id]
 ```
 
@@ -131,6 +133,39 @@ lease `cilctl-<user>`. Remote commands run with `~/.opencode/bin` and
 `~/.local/bin` on PATH. On POSIX systems cilctl replaces itself with ssh
 or scp, so the exit code, terminal and signals are ssh's; on Windows it
 waits and passes the exit code on.
+
+## Persistent volumes
+
+`--volume UUID:MOUNT:GB` (repeatable) asks the CIL for a disk that
+outlives the lease. The first lease naming a UUID creates it (ext4,
+mounted at MOUNT; on Xen hosts owned by the lease user once cloud-init
+has finished, `cloud-init status --wait`); later leases naming it get
+the same data on the same host; a request naming a volume another lease
+holds is refused (409). MOUNT may not be `/tmp`, nor in, below or above
+/bin, /boot, /dev, /etc, /home, /lib, /lib32, /lib64, /libx32, /proc,
+/run, /sbin, /sys, /usr (but /usr/local), /var/lib/cloud, /var/lock or
+/var/run, nor inside another volume of the same lease; on Xen hosts a
+MOUNT that is a symlink in the image fails the lease's cloud-init. The
+CIL needs volume support on the pool's hosts (libvirt hosts, or Xen
+hosts from CIL 0.13.0). An existing volume keeps its size; `volumes`
+lists them and `volume-delete` removes one no lease holds.
+
+Yocto builds keep their downloads and shared state across leases this
+way. kas passes DL_DIR and SSTATE_DIR from the environment on to
+bitbake:
+
+```
+cilctl up --name yocto-build --cpu 12 --ram 20480 --disk 200 --ttl 1440 \
+  --volume yocto-dl:/var/cache/yocto/downloads:60 \
+  --volume yocto-sstate:/var/cache/yocto/sstate:150
+cilctl ssh <id> 'cloud-init status --wait >/dev/null; [ $? -ne 1 ] || exit 1
+  export DL_DIR=/var/cache/yocto/downloads SSTATE_DIR=/var/cache/yocto/sstate
+  cd src && kas build kas/machine.yml'
+```
+
+The first build fills both; the next lease with the same UUIDs starts
+from them. Prune old sstate now and then (`find /var/cache/yocto/sstate
+-atime +90 -type f -delete`) before it outgrows the volume.
 
 ## Setup recipes
 
